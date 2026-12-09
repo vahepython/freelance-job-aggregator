@@ -28,3 +28,4 @@ htmlcov/
 
 # Logs
 *.log
+/celerybeat-schedule*

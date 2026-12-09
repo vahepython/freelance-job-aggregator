@@ -5,13 +5,24 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-async def get_messages_list(access_token: str,
-                            client: httpx.AsyncClient) -> dict:
+async def get_messages_list(
+    access_token: str,
+    client: httpx.AsyncClient,
+    *,
+    query: str | None = None,
+    page_token: str | None = None,
+    max_results: int = 5,
+) -> dict:
+    params: dict[str, str | int] = {"maxResults": max_results}
+    if query is not None:
+        params["q"] = query
+    if page_token is not None:
+        params["pageToken"] = page_token
 
     response = await client.get("https://gmail.googleapis.com/gmail/v1/users/me/messages",
                                 headers={"Authorization": f"Bearer {access_token}"},
                                 timeout=10.0,
-                                params={"maxResults": 5})
+                                params=params)
     response.raise_for_status()
     try:
         payload = response.json()

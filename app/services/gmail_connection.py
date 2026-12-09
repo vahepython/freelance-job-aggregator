@@ -1,14 +1,13 @@
 import httpx
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-
-from fastapi import HTTPException
 from starlette import status
 
-from app.db.models.google_account import GoogleAccount
 from app.core.encryption import decrypt_refresh_token
-
+from app.db.models.google_account import GoogleAccount
 from app.integrations.google.oauth import refresh_access_token
+
 
 async def get_gmail_access_token(user_id: int,
                                  session: AsyncSession,
@@ -20,7 +19,13 @@ async def get_gmail_access_token(user_id: int,
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Gmail account not connected"
                             )
 
-    enc_refresh_token = google_acc.encrypted_refresh_token
+    return await refresh_connected_account(google_acc, client)
+
+
+async def refresh_connected_account(
+    account: GoogleAccount, client: httpx.AsyncClient
+) -> str:
+    enc_refresh_token = account.encrypted_refresh_token
     if enc_refresh_token is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No refresh token found"
                             )

@@ -5,7 +5,6 @@ import httpx
 
 from app.core.config import settings
 
-
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
 GMAIL_READONLY_SCOPE = "https://www.googleapis.com/auth/gmail.readonly"
 
@@ -94,6 +93,9 @@ async def refresh_access_token(client: httpx.AsyncClient,
         "client_secret": settings.client_secret,
     }, timeout=10.0)
 
+    if response.status_code != 400:
+        response.raise_for_status()
+
     try:
         payload = response.json()
     except ValueError as exc:
@@ -102,8 +104,12 @@ async def refresh_access_token(client: httpx.AsyncClient,
     if not isinstance(payload, dict):
         raise TypeError("Invalid data type")
 
-    if response.status_code == 400 and payload.get("error") == "access_denied":
-        raise GoogleReconnectRequired("Refresh token has been expired. cConnect your gmail again")
+    if response.status_code == 400 and payload.get("error") in {
+        "access_denied",
+        "invalid_grant",
+    }:
+        raise GoogleReconnectRequired("Refresh token rejected. Connect Gmail again.")
+    response.raise_for_status()
 
     access_token = payload.get("access_token")
     if not isinstance(access_token, str) or not access_token.strip():

@@ -8,6 +8,7 @@ from app.db.base import db_session
 from app.db.models.user import User
 from app.integrations.google.gmail import get_message, get_messages_list
 from app.services.gmail_connection import get_gmail_access_token
+from app.integrations.google.message_decoder import decode_gmail_message
 
 
 async def main():
@@ -52,14 +53,11 @@ async def main():
                 client=client,
             )
 
-            headers = {
-                header["name"].casefold(): header["value"]
-                for header in message.get("payload", {}).get("headers", [])
-            }
-
-            print("From:", headers.get("from", "Unknown sender"))
-            print("Subject:", headers.get("subject", "No subject"))
-            print("Snippet:", message.get("snippet", ""))
+            email = decode_gmail_message(message)
+            print("From:", email.sender or "Unknown sender")
+            print("Subject:", email.subject or "No subject")
+            print("Body:")
+            print(email.text or "No inline message body found.")
 
 
 if __name__ == "__main__":
