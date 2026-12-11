@@ -60,9 +60,30 @@ async def show_saved_jobs(
         await message.answer("Укажи номер страницы, например /saved 2.")
         return
 
+    await send_saved_jobs_page(message, message.from_user.id, page, session, bot)
+
+
+@jobs_router.callback_query(F.data == "saved_jobs")
+async def show_saved_jobs_from_menu(
+    callback: CallbackQuery, session: AsyncSession, bot: Bot
+) -> None:
+    message = callback.message
+    if not isinstance(message, Message) or message.chat.type != "private":
+        await callback.answer(
+            "Открой личный чат с ботом / Open a private chat with the bot"
+        )
+        return
+
+    await callback.answer()
+    await send_saved_jobs_page(message, callback.from_user.id, 1, session, bot)
+
+
+async def send_saved_jobs_page(
+    message: Message, telegram_id: int, page: int, session: AsyncSession, bot: Bot
+) -> None:
     results = await saved_jobs(
         session,
-        message.from_user.id,
+        telegram_id,
         message.chat.id,
         offset=(page - 1) * SAVED_PAGE_SIZE,
         limit=SAVED_PAGE_SIZE + 1,

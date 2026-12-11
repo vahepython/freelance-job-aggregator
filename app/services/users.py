@@ -1,16 +1,22 @@
 import logging
 
-from aiogram import  Router, F
+from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
-from aiogram.types import Message, CallbackQuery
-from sqlalchemy.ext.asyncio import AsyncSession
+from aiogram.types import CallbackQuery, Message
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.bot.keyboards.menu import country_keyboard
-from app.db.models.user import User
 from app.bot.enums import CountryEnum
-from app.services.utilities import get_user
-from app.bot.keyboards.menu import get_gmail_keyboard
+from app.bot.keyboards.menu import (
+    country_keyboard,
+    get_gmail_keyboard,
+    get_keywords_keyboard,
+    main_menu_keyboard,
+)
+from app.db.models import GoogleAccount, User
+from app.services.utilities import get_active_keywords, get_user
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -18,14 +24,16 @@ logger = logging.getLogger(__name__)
 
 @router.message(CommandStart(), F.chat.type == "private")
 async def welcome_user(message: Message, session: AsyncSession):
+    if message.from_user is None:
+        return
+
     user = await get_user(session, message.from_user.id)
     if user is None:
-        new_user = User(telegram_id=message.from_user.id,
-                        chat_id=message.chat.id,
-                        country=None)
+        new_user = User(
+            telegram_id=message.from_user.id, chat_id=message.chat.id, country=None
+        )
         session.add(new_user)
         await session.commit()
-        await session.refresh(new_user)
         welcome_text = (
             "Привет! 👋 Добро пожаловать в Freelance Job Aggregator.\n\n"
             "Я отбираю подходящие freelance-заказы из email-уведомлений "
@@ -42,11 +50,48 @@ async def welcome_user(message: Message, session: AsyncSession):
             "🌍 First, select your country. "
             "If it isn’t listed, tap “Другая / Other”."
         )
-        await message.answer(text=welcome_text, reply_markup=country_keyboard(), parse_mode="HTML")
+        await message.answer(
+            text=welcome_text, reply_markup=country_keyboard(), parse_mode="HTML"
+        )
+        return
 
-    else:
-        await message.answer("С возвращением! / Welcome back!")
+    await show_setup_or_menu(message, session, user)
 
+
+async def show_setup_or_menu(
+    message: Message, session: AsyncSession, user: User
+) -> None:
+    if user.country is None:
+        await message.answer(
+            "С возвращением! Выбери страну.\nWelcome back! Select your country.",
+            reply_markup=country_keyboard(),
+        )
+        return
+
+    gmail_id = await session.scalar(
+        select(GoogleAccount.id).where(GoogleAccount.user_id == user.id)
+    )
+    if gmail_id is None:
+        await message.answer(
+            "Подключи Gmail, чтобы получать заказы.\nConnect Gmail to receive jobs.",
+            reply_markup=get_gmail_keyboard(),
+        )
+        return
+
+    keywords = await get_active_keywords(session, user.id)
+    if not keywords:
+        await message.answer(
+            "Gmail подключён. Добавь ключевые слова.\nGmail is connected. Add your keywords.",
+            reply_markup=get_keywords_keyboard(),
+        )
+        return
+
+    await message.answer(
+        "С возвращением! / Welcome back!\n\n"
+        "Gmail подключён / Gmail connected\n"
+        f"Ключевые слова / Keywords: {', '.join(keywords)}",
+        reply_markup=main_menu_keyboard(),
+    )
 
 
 @router.callback_query(F.data.startswith("country:"))
@@ -94,12 +139,6 @@ async def select_country(
 
     try:
         await session.commit()
-        if isinstance(callback.message, Message):
-            await callback.message.answer(
-                "Теперь подключи Gmail.\n"
-                "Now connect your Gmail account.",
-                reply_markup=get_gmail_keyboard(),
-            )
     except SQLAlchemyError:
         await session.rollback()
         logger.exception("Failed to save user country")
@@ -109,15 +148,10 @@ async def select_country(
         )
         return
 
-    await callback.answer(
-        "Страна сохранена / Country saved",
-    )
+    await callback.answer("Страна сохранена / Country saved")
+    await show_setup_or_menu(callback.message, session, user)
 
-    await callback.message.edit_reply_markup(reply_markup=None)
-
-    await callback.message.answer(
-        "Страна сохранена ✅\n"
-        "Следующий шаг — подключить Gmail.\n\n"
-        "Country saved ✅\n"
-        "Next, connect your Gmail account."
-    )
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except TelegramBadRequest:
+        logger.debug("Could not remove the country picker", exc_info=True)

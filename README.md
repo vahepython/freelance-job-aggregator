@@ -52,8 +52,8 @@ Run each process in its own terminal from the repository root with your project'
 ```sh
 python -m uvicorn app.main:app
 python -m app.bot.main
-python -m celery -A app.workers.celery:celery_app worker --loglevel=INFO
-python -m celery -A app.workers.celery:celery_app beat --loglevel=INFO
+python -m celery -A app.workers.celery_app:celery_app worker --loglevel=INFO
+python -m celery -A app.workers.celery_app:celery_app beat --loglevel=INFO
 ```
 
 For local development on Windows, start the worker with `--pool=solo`. Use one Beat process per Redis broker.

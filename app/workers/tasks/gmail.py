@@ -16,7 +16,7 @@ from app.core.config import settings
 from app.db.base import async_engine
 from app.integrations.google.oauth import GoogleReconnectRequired
 from app.services.ingestion import ingest_gmail, users_with_job_alerts
-from app.workers.celery import celery_app
+from app.workers.celery_app import celery_app
 from app.workers.schedule import GMAIL_POLL_SECONDS
 
 logger = logging.getLogger(__name__)

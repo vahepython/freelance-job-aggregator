@@ -56,11 +56,11 @@ services:
 
   worker:
     <<: *app
-    command: ["python", "-m", "celery", "-A", "app.workers.celery:celery_app", "worker", "--loglevel=INFO", "--concurrency=2"]
+    command: ["python", "-m", "celery", "-A", "app.workers.celery_app:celery_app", "worker", "--loglevel=INFO", "--concurrency=2"]
 
   beat:
     <<: *app
-    command: ["python", "-m", "celery", "-A", "app.workers.celery:celery_app", "beat", "--loglevel=INFO", "--schedule=/tmp/celerybeat-schedule"]
+    command: ["python", "-m", "celery", "-A", "app.workers.celery_app:celery_app", "beat", "--loglevel=INFO", "--schedule=/tmp/celerybeat-schedule"]
 
 volumes:
   postgres-data:

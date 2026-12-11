@@ -1,37 +1,35 @@
+import json
 import logging
 import secrets
-import json
-
-import httpx
-from fastapi import APIRouter, HTTPException, Query, Depends, Cookie
-from fastapi.responses import RedirectResponse, JSONResponse
-from starlette import status
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
-
-from redis.exceptions import (
-    ConnectionError as RedisConnectionError,
-    TimeoutError as RedisTimeoutError
-)
-
 from urllib.parse import urlencode
 
+import httpx
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse, RedirectResponse
 from redis.asyncio import Redis
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
+from starlette import status
+
 from app.core.config import settings
+from app.core.encryption import encrypt_refresh_token
 from app.db.base import db_session
 from app.db.models.google_account import GoogleAccount
-
 from app.db.models.user import User
-from app.services.utilities import get_redis
-
-from app.services.utilities import get_async_client
 from app.integrations.google.oauth import (
+    GoogleOAuthError,
+    InvalidAuthorizationCodeError,
     exchange_code_for_tokens,
-    InvalidAuthorizationCodeError, GoogleOAuthError
 )
-from app.core.encryption import encrypt_refresh_token
-from app.services.utilities import notify_gmail_connected
+from app.services.utilities import (
+    get_active_keywords,
+    get_async_client,
+    get_redis,
+    notify_gmail_connected,
+)
 
 logger = logging.getLogger(__name__)
 oauth_router = APIRouter(prefix="/oauth", tags=["oauth"])
@@ -252,11 +250,17 @@ async def get_google_callback(
 
             if not isinstance(gmail_email, str) or not gmail_email.strip():
                 raise GoogleOAuthError("Gmail email address is missing.")
+            gmail_email = gmail_email.strip()
 
             existing_account = await session.scalar(
-                select(GoogleAccount).where(
-                    GoogleAccount.user_id == user_id
-                )
+                select(GoogleAccount)
+                .where(GoogleAccount.user_id == user_id)
+                .with_for_update()
+            )
+            same_mailbox = (
+                existing_account is not None
+                and existing_account.email is not None
+                and existing_account.email.strip().casefold() == gmail_email.casefold()
             )
 
             if refresh_token:
@@ -264,10 +268,9 @@ async def get_google_callback(
                     refresh_token
                 )
             elif (
-                    existing_account is not None
-                    and existing_account.email.casefold()
-                    == gmail_email.casefold()
-                    and existing_account.encrypted_refresh_token
+                same_mailbox
+                and existing_account is not None
+                and existing_account.encrypted_refresh_token
             ):
                 encrypted_refresh_token = (
                     existing_account.encrypted_refresh_token
@@ -297,8 +300,13 @@ async def get_google_callback(
                 )
                 existing_account.granted_scopes = granted_scopes
 
+            saved_keywords = (
+                await get_active_keywords(session, user_id) if same_mailbox else None
+            )
             await session.commit()
-            await notify_gmail_connected(chat_id=user.chat_id)
+            await notify_gmail_connected(
+                chat_id=user.chat_id, saved_keywords=saved_keywords
+            )
 
         except InvalidAuthorizationCodeError:
             response = JSONResponse(

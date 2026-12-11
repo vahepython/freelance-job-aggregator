@@ -1,8 +1,10 @@
 import asyncio
+import json
 import os
 from base64 import urlsafe_b64encode
 from collections import Counter
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 from urllib.parse import parse_qs
 from uuid import uuid4
 
@@ -74,10 +76,13 @@ async def test_mailbox_retry_dedup_and_user_job_actions(monkeypatch):
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
 
+    from app.api.routes.oauth import get_google_callback
+    from app.bot.enums import CountryEnum
     from app.bot.handlers.jobs import jobs_router
+    from app.bot.handlers.keywords import keywords_router
     from app.bot.keyboards.jobs import JobAction
     from app.bot.middleware import database
-    from app.core.encryption import encrypt_refresh_token
+    from app.core.encryption import decrypt_refresh_token, encrypt_refresh_token
     from app.db.base import Model
     from app.db.models import (
         GoogleAccount,
@@ -88,7 +93,8 @@ async def test_mailbox_retry_dedup_and_user_job_actions(monkeypatch):
         ProcessedEmail,
         User,
     )
-    from app.services import ingestion, jobs, notifications
+    from app.integrations.google.oauth import GMAIL_READONLY_SCOPE
+    from app.services import ingestion, jobs, notifications, users, utilities
 
     schema = f"job_test_{uuid4().hex}"
     admin = create_async_engine(TEST_DATABASE_URL)
@@ -110,8 +116,8 @@ async def test_mailbox_retry_dedup_and_user_job_actions(monkeypatch):
         async with sessions.begin() as session:
             session.add_all(
                 [
-                    User(id=1, telegram_id=11, chat_id=11),
-                    User(id=2, telegram_id=22, chat_id=22),
+                    User(telegram_id=11, chat_id=11, country=CountryEnum.ARMENIA),
+                    User(telegram_id=22, chat_id=22),
                 ]
             )
             await session.flush()
@@ -201,11 +207,13 @@ async def test_mailbox_retry_dedup_and_user_job_actions(monkeypatch):
                 )
 
         dispatcher = Dispatcher()
+        dispatcher.include_router(users.router)
         dispatcher.include_router(jobs_router)
+        dispatcher.include_router(keywords_router)
         dispatcher.callback_query.middleware(database.DatabaseMiddleware())
         dispatcher.message.middleware(database.DatabaseMiddleware())
 
-        async def press(update_id, actor, button):
+        async def press(update_id, actor, data):
             user = TelegramUser(id=actor, first_name="Tester", is_bot=False)
             message = Message(
                 message_id=100,
@@ -217,38 +225,189 @@ async def test_mailbox_retry_dedup_and_user_job_actions(monkeypatch):
                 from_user=user,
                 chat_instance="test",
                 message=message,
-                data=button.callback_data,
+                data=data,
             )
             await dispatcher.feed_update(
                 bot, Update(update_id=update_id, callback_query=callback)
             )
 
-        await press(1, 22, buttons[1])
+        async def command(update_id, actor, text):
+            message = Message(
+                message_id=101,
+                date=datetime.now(UTC),
+                chat=Chat(id=actor, type="private"),
+                from_user=TelegramUser(id=actor, first_name="Tester", is_bot=False),
+                text=text,
+            )
+            await dispatcher.feed_update(
+                bot, Update(update_id=update_id, message=message)
+            )
+
+        def menu_actions():
+            return [
+                option.callback_data
+                for row in telegram.sent[-1].reply_markup.inline_keyboard
+                for option in row
+            ]
+
+        async def connect_gmail(user_id, email, refresh_token=None):
+            def google_oauth(request):
+                if request.url.host == "oauth2.googleapis.com":
+                    assert request.method == "POST"
+                    tokens = {
+                        "access_token": "test-access-token",
+                        "token_type": "Bearer",
+                        "scope": GMAIL_READONLY_SCOPE,
+                    }
+                    if refresh_token is not None:
+                        tokens["refresh_token"] = refresh_token
+                    return httpx.Response(200, json=tokens)
+                assert request.url.host == "gmail.googleapis.com"
+                assert request.url.path.endswith("/profile")
+                assert request.headers["Authorization"] == "Bearer test-access-token"
+                return httpx.Response(200, json={"emailAddress": email})
+
+            state_data = json.dumps(
+                {"user_id": user_id, "browser_session_id": "test-browser"}
+            )
+            redis = AsyncMock()
+            redis.get.return_value = state_data
+            redis.getdel.return_value = state_data
+            monkeypatch.setattr(utilities, "Bot", lambda *, token: bot)
+            async with (
+                sessions() as session,
+                httpx.AsyncClient(
+                    transport=httpx.MockTransport(google_oauth)
+                ) as client,
+            ):
+                return await get_google_callback(
+                    state="test-state",
+                    code="test-code",
+                    error=None,
+                    browser_id="test-browser",
+                    redis_client=redis,
+                    client=client,
+                    session=session,
+                )
+
+        await press(1, 22, buttons[1].callback_data)
         async with sessions() as session:
             assert (await session.get(JobMatch, match_id)).status == "new"
 
-        await press(2, 11, buttons[1])
-        await press(3, 11, buttons[1])
+        await press(2, 11, buttons[1].callback_data)
+        await press(3, 11, buttons[1].callback_data)
         async with sessions() as session:
             assert len(await jobs.saved_jobs(session, 11, 11, 0, 10)) == 1
 
-        saved = Message(
-            message_id=101,
-            date=datetime.now(UTC),
-            chat=Chat(id=11, type="private"),
-            from_user=TelegramUser(id=11, first_name="Tester", is_bot=False),
-            text="/saved",
+        await command(4, 11, "/start")
+        assert "python, fastapi" in telegram.sent[-1].text
+        assert menu_actions() == ["keywords_set", "saved_jobs", "gmail_connect"]
+
+        await press(5, 11, "saved_jobs")
+        assert (
+            telegram.sent[-1].chat_id == 11 and "Python API" in telegram.sent[-1].text
         )
-        await dispatcher.feed_update(bot, Update(update_id=4, message=saved))
+        await command(6, 11, "/saved")
         assert (
             telegram.sent[-1].chat_id == 11 and "Python API" in telegram.sent[-1].text
         )
 
-        await press(5, 11, buttons[2])
+        await press(7, 11, buttons[2].callback_data)
         async with sessions() as session:
             assert (await session.get(JobMatch, match_id)).status == "ignored"
             assert await jobs.saved_jobs(session, 11, 11, 0, 10) == []
         assert telegram.edits[-1].text == "Заказ скрыт."
+
+        await command(8, 33, "/start")
+        assert "country:am" in menu_actions()
+        await command(9, 33, "/start")
+        assert "country:am" in menu_actions()
+
+        before = len(telegram.sent)
+        await press(10, 33, "country:am")
+        assert len(telegram.sent) == before + 1
+        assert menu_actions() == ["gmail_connect"]
+        await command(11, 33, "/start")
+        assert menu_actions() == ["gmail_connect"]
+
+        async with sessions() as session:
+            user = (
+                await session.execute(select(User).where(User.telegram_id == 33))
+            ).scalar_one()
+            assert user.country == CountryEnum.ARMENIA
+        assert (
+            await connect_gmail(user.id, "alerts@example.com", "first-token")
+        ).status_code == 200
+        assert menu_actions() == ["keywords_set"]
+        async with sessions() as session:
+            initial_account = (
+                await session.execute(
+                    select(GoogleAccount).where(GoogleAccount.user_id == user.id)
+                )
+            ).scalar_one()
+
+        assert (await connect_gmail(user.id, "alerts@example.com")).status_code == 200
+        assert menu_actions() == ["keywords_set"]
+        await command(12, 33, "/start")
+        rows = telegram.sent[-1].reply_markup.inline_keyboard
+        assert [[button.text for button in row] for row in rows] == [
+            ["Keywords Setup · Настроить ключевые слова"],
+        ]
+        assert menu_actions() == ["keywords_set"]
+
+        await press(13, 33, "keywords_set")
+        for update_id, keyword in enumerate(("python", "docker", "fastapi"), start=14):
+            await command(update_id, 33, keyword)
+        await press(17, 33, "keywords_done")
+
+        confirmation = telegram.sent[-1].text
+        assert "python, docker, fastapi" in confirmation
+        assert "Что дальше\n" in confirmation and "What happens next\n" in confirmation
+        assert "Раз в 5 мин. я проверяю уведомления Upwork и Kwork" in confirmation
+        assert (
+            "I check your Gmail for Upwork and Kwork alerts every 5 minutes"
+            in confirmation
+        )
+        assert confirmation.count("/saved") == 2
+        assert menu_actions() == ["keywords_set", "saved_jobs", "gmail_connect"]
+
+        assert (await connect_gmail(user.id, "ALERTS@example.com")).status_code == 200
+        assert "Gmail reconnected" in telegram.sent[-1].text
+        assert "python, docker, fastapi" in telegram.sent[-1].text
+        assert menu_actions() == ["keywords_set", "saved_jobs", "gmail_connect"]
+        async with sessions() as session:
+            account = await session.get(GoogleAccount, initial_account.id)
+            assert (
+                account.encrypted_refresh_token
+                == initial_account.encrypted_refresh_token
+            )
+
+        assert (
+            await connect_gmail(user.id, "alerts@example.com", "rotated-token")
+        ).status_code == 200
+        assert menu_actions() == ["keywords_set", "saved_jobs", "gmail_connect"]
+        before = len(telegram.sent)
+        assert (
+            await connect_gmail(user.id, "different@example.com")
+        ).status_code == 400
+        assert len(telegram.sent) == before
+        async with sessions() as session:
+            account = (
+                await session.execute(
+                    select(GoogleAccount).where(GoogleAccount.user_id == user.id)
+                )
+            ).scalar_one()
+            assert account.id == initial_account.id
+            assert account.email == "alerts@example.com"
+            assert (
+                decrypt_refresh_token(account.encrypted_refresh_token)
+                == "rotated-token"
+            )
+            assert await utilities.get_active_keywords(session, user.id) == [
+                "python",
+                "docker",
+                "fastapi",
+            ]
     finally:
         await bot.session.close()
         await engine.dispose()
